@@ -1,0 +1,1424 @@
+{
+  "format": "velxio-project",
+  "version": 1,
+  "exportedAt": "2026-12-07T11:30:10.605Z",
+  "name": "sketch",
+  "boards": [
+    {
+      "id": "esp32",
+      "boardKind": "esp32",
+      "x": 381.23412166516533,
+      "y": 209.11423447030865,
+      "rotation": 90,
+      "activeFileGroupId": "group-esp32",
+      "languageMode": "arduino",
+      "serialBaudRate": 115200,
+      "libraries": [
+        "ESP32Servo",
+        "LiquidCrystal_I2C",
+        "PubSubClient"
+      ]
+    }
+  ],
+  "fileGroups": {
+    "group-esp32": [
+      {
+        "name": "sketch.ino",
+        "content": "#include <ESP32Servo.h>\n#include <Wire.h>\n#include <LiquidCrystal_I2C.h>\n#include <WiFi.h>\n#include <PubSubClient.h>\n\n// ==================== Wi-Fi ====================\n\nconst char* ssid = \"Velxio-GUEST\";\nconst char* password = \"\";\n\nbool wifiConnected = false;\n\nunsigned long lastRetry = 0;\nconst unsigned long retryInterval = 5000;\n\n\n// ==================== LCD 1602 I2C ====================\n\nLiquidCrystal_I2C lcd(0x27, 16, 2);\n\n\n// ==================== Sensors ====================\n\nconst int trigPinExit = 5;\nconst int echoPinExit = 32;\n\nconst int trigPinEntry = 21;\nconst int echoPinEntry = 33;\n\nconst int trigPinSlotA = 19;\nconst int echoPinSlotA = 34;\n\nconst int trigPinSlotB = 18;\nconst int echoPinSlotB = 35;\n\nconst float Threshold_dis_forenex = 50;\nconst float Threshold_dis_forslot = 150;\n\n\n// ==================== Servo Motors ====================\n\nconst int servoPinEntry = 13;\nconst int servoPinExit = 12;\n\nServo entryGate;\nServo exitGate;\n\nconst int gateOpenAngle = 90;\nconst int gateClosedAngle = 0;\n\nunsigned long entryGateUntil = 0;\nunsigned long exitGateUntil = 0;\n\nconst unsigned long gateOpenDuration = 2500;\n\n\n// ==================== RGB LED ====================\n\nconst int redPin = 25;\nconst int greenPin = 26;\nconst int bluePin = 27;\n\n\n// ==================== Piezo Buzzer ====================\n\nconst int buzzerPin = 14;\n\n\n// ==================== System Variables ====================\n\nbool previousEntryDetected = false;\nbool previousExitDetected = false;\n\n\n// ==================== MQTT ====================\nconst char* mqtt_server = \"broker.emqx.io\";\nconst int mqtt_port = 1883;\n\nconst char* mqtt_topic = \"sleet/smartparking/status\";\n\nWiFiClient espClient;\nPubSubClient mqttClient(espClient);\n\nunsigned long lastMqttRetry = 0;\nunsigned long lastPublish = 0;\n// Function declarations\nvoid checkWiFi();\nvoid checkMQTT();\nfloat getDistance(int trigPin, int echoPin);\n\n// ==================== Setup ====================\nvoid setup() {\n\n  Serial.begin(115200);\n\n\n  // LCD Initialization\n\n  Wire.begin(22, 23);\n\n  lcd.init();\n  lcd.backlight();\n\n  lcd.setCursor(0, 0);\n  lcd.print(\"Smart Parking\");\n\n  lcd.setCursor(0, 1);\n  lcd.print(\"System Starting\");\n\n\n  // MQTT Initialization\n  mqttClient.setServer(mqtt_server, mqtt_port);\n  mqttClient.setBufferSize(512);\n  mqttClient.setSocketTimeout(2);\n\n  // Sensors Initialization\n\n  pinMode(trigPinEntry, OUTPUT);\n  pinMode(echoPinEntry, INPUT);\n\n  pinMode(trigPinExit, OUTPUT);\n  pinMode(echoPinExit, INPUT);\n\n  pinMode(trigPinSlotA, OUTPUT);\n  pinMode(echoPinSlotA, INPUT);\n\n  pinMode(trigPinSlotB, OUTPUT);\n  pinMode(echoPinSlotB, INPUT);\n\n\n  // Entry Servo\n\n  entryGate.setPeriodHertz(50);\n  entryGate.attach(servoPinEntry, 500, 2400);\n  entryGate.write(gateClosedAngle);\n\n\n  // Exit Servo\n\n  exitGate.setPeriodHertz(50);\n  exitGate.attach(servoPinExit, 500, 2400);\n  exitGate.write(gateClosedAngle);\n\n\n  // RGB LED\n\n  pinMode(redPin, OUTPUT);\n  pinMode(greenPin, OUTPUT);\n  pinMode(bluePin, OUTPUT);\n\n\n  // Buzzer\n\n  pinMode(buzzerPin, OUTPUT);\n  digitalWrite(buzzerPin, LOW);\n\n\n  // Initial RGB Color\n\n  digitalWrite(redPin, LOW);\n  digitalWrite(greenPin, LOW);\n  digitalWrite(bluePin, HIGH);\n\n\n  // ==================== Wi-Fi Initialization ====================\n\n  WiFi.mode(WIFI_STA);\n\n  WiFi.begin(ssid, password);\n\n  lastRetry = millis();\n\n  Serial.println(\"Connecting to WiFi...\");\n\n\n  Serial.println(\"Smart Parking System Initialized\");\n\n  delay(2000);\n\n  lcd.clear();\n\n}\n\n\n// ==================== Loop ====================\n\nvoid loop() {\n\n\n  // ==================== Read Sensors ====================\n\n  float distEntry = getDistance(trigPinEntry, echoPinEntry);\n\n  float distExit = getDistance(trigPinExit, echoPinExit);\n\n  float distSlotA = getDistance(trigPinSlotA, echoPinSlotA);\n\n  float distSlotB = getDistance(trigPinSlotB, echoPinSlotB);\n\n\n  // Print Sensor Readings\n\n  Serial.printf(\n    \"Entry: %.1f cm | Exit: %.1f cm | Slot A: %.1f cm | Slot B: %.1f cm\\n\",\n    distEntry, distExit, distSlotA, distSlotB\n  );\n\n  // ==================== Entry Detection ====================\n\n  bool entryDetected =\n    (distEntry > 0 && distEntry < Threshold_dis_forenex);\n\n  if (entryDetected) {\n\n    Serial.println(\"  -> [Entry]: Entry Detected\");\n\n  }\n\n\n  // ==================== Exit Detection ====================\n\n  bool exitDetected =\n    (distExit > 0 && distExit < Threshold_dis_forenex);\n\n  if (exitDetected) {\n\n    Serial.println(\"  -> [Exit]: Exit Detected\");\n\n  }\n\n\n  // ==================== Slot A ====================\n\n  bool slotAOccupied =\n    (distSlotA > 0 && distSlotA < Threshold_dis_forslot);\n\n  if (slotAOccupied) {\n\n    Serial.println(\"  -> [Slot A]: Occupied\");\n\n  }\n  else {\n\n    Serial.println(\"  -> [Slot A]: Available\");\n\n  }\n\n\n  // ==================== Slot B ====================\n\n  bool slotBOccupied =\n    (distSlotB > 0 && distSlotB < Threshold_dis_forslot);\n\n  if (slotBOccupied) {\n\n    Serial.println(\"  -> [Slot B]: Occupied\");\n\n  }\n  else {\n\n    Serial.println(\"  -> [Slot B]: Available\");\n\n  }\n\n\n  // ==================== Parking Status ====================\n\n  bool readingsValid =\n    (distSlotA > 0 && distSlotB > 0);\n\n  bool parkingFull =\n    slotAOccupied && slotBOccupied;\n\n  int availableSlots = 0;\n\n  if (readingsValid) {\n\n    availableSlots =\n      2 - (int)slotAOccupied - (int)slotBOccupied;\n\n  }\n\n  Serial.printf(\"Available Slots: %d / 2\\n\", availableSlots);\n\n\n  // ==================== LCD Display ====================\n\n  lcd.setCursor(0, 0);\n\n  if (!readingsValid) {\n\n    lcd.print(\"Sensor Error    \");\n\n  }\n  else {\n\n    lcd.print(\"A:\");\n\n    lcd.print(slotAOccupied ? \"FULL\" : \"FREE\");\n\n    lcd.print(\" B:\");\n\n    lcd.print(slotBOccupied ? \"FULL\" : \"FREE\");\n\n    lcd.print(\"   \");\n\n  }\n\n\n  lcd.setCursor(0, 1);\n\n  if (readingsValid) {\n\n    lcd.print(\"Available: \");\n\n    lcd.print(availableSlots);\n\n    lcd.print(\"/2  \");\n\n  }\n  else {\n\n    lcd.print(\"Available: --   \");\n\n  }\n\n\n  // ==================== RGB LED Control ====================\n\n  if (!readingsValid) {\n\n    // Blue: Sensor Error\n\n    digitalWrite(redPin, LOW);\n    digitalWrite(greenPin, LOW);\n    digitalWrite(bluePin, HIGH);\n\n  }\n  else if (parkingFull) {\n\n    // Red: Parking Full\n\n    digitalWrite(redPin, HIGH);\n    digitalWrite(greenPin, LOW);\n    digitalWrite(bluePin, LOW);\n\n  }\n  else {\n\n    // Green: Parking Available\n\n    digitalWrite(redPin, LOW);\n    digitalWrite(greenPin, HIGH);\n    digitalWrite(bluePin, LOW);\n\n  }\n\n\n  // ==================== Piezo Buzzer Control ====================\n\n  if (readingsValid && parkingFull) {\n\n    digitalWrite(\n      buzzerPin,\n      (millis() % 1000 < 200) ? HIGH : LOW\n    );\n\n  }\n  else {\n\n    digitalWrite(buzzerPin, LOW);\n\n  }\n\n\n  // ==================== Entry Gate Control ====================\n\n  if (entryDetected && !previousEntryDetected && !parkingFull) {\n\n    entryGateUntil = millis() + gateOpenDuration;\n\n    Serial.println(\"  -> [Entry Gate]: Opening\");\n\n  }\n\n\n  // ==================== Exit Gate Control ====================\n\n  if (exitDetected && !previousExitDetected) {\n\n    exitGateUntil = millis() + gateOpenDuration;\n\n    Serial.println(\"  -> [Exit Gate]: Opening\");\n\n  }\n\n\n  // Update Previous States\n\n  previousEntryDetected = entryDetected;\n  previousExitDetected = exitDetected;\n\n\n  // Entry Servo\n\n  bool entryGateOpen = millis() < entryGateUntil;\n\n  if (entryGateOpen) {\n\n    entryGate.write(gateOpenAngle);\n\n  }\n  else {\n\n    entryGate.write(gateClosedAngle);\n\n  }\n\n\n  // Exit Servo\n\n  bool exitGateOpen = millis() < exitGateUntil;\n\n  if (exitGateOpen) {\n\n    exitGate.write(gateOpenAngle);\n\n  }\n  else {\n\n    exitGate.write(gateClosedAngle);\n\n  }\n\n\n  // ==================== Wi-Fi Control ====================\n\n  checkWiFi();\n\n  // ==================== MQTT Publish ====================\n\n  checkMQTT();\n\n  if (WiFi.status() == WL_CONNECTED && mqttClient.connected() &&\n      millis() - lastPublish >= 1000) {\n\n    lastPublish = millis();\n\n    char message[300];\n\n    snprintf(message, sizeof(message),\n      \"{\\\"entry\\\":%.1f,\\\"exit\\\":%.1f,\"\n      \"\\\"slotA\\\":\\\"%s\\\",\\\"slotB\\\":\\\"%s\\\",\"\n      \"\\\"available\\\":%d,\\\"status\\\":\\\"%s\\\",\"\n      \"\\\"entryGate\\\":\\\"%s\\\",\\\"exitGate\\\":\\\"%s\\\"}\",\n\n      distEntry,\n      distExit,\n\n      distSlotA <= 0 ? \"ERROR\" :\n      (slotAOccupied ? \"FULL\" : \"FREE\"),\n\n      distSlotB <= 0 ? \"ERROR\" :\n      (slotBOccupied ? \"FULL\" : \"FREE\"),\n\n      readingsValid ? availableSlots : -1,\n\n      !readingsValid ? \"SENSOR ERROR\" :\n      (parkingFull ? \"FULL\" : \"AVAILABLE\"),\n\n      entryGateOpen ? \"OPEN\" : \"CLOSED\",\n      exitGateOpen ? \"OPEN\" : \"CLOSED\"\n    );\n\n    if (mqttClient.publish(mqtt_topic, message)) {\n      Serial.println(message);\n    } else {\n      Serial.println(\"MQTT publish failed\");\n    }\n  }\n\n\n\n  Serial.println(\"--------------------------------------------------\");\n\n  delay(500);\n\n}\n\n\n// ==================== Wi-Fi Function ====================\n\nvoid checkWiFi() {\n\n  if (WiFi.status() == WL_CONNECTED) {\n\n    if (!wifiConnected) {\n\n      wifiConnected = true;\n\n      Serial.println(\"WiFi Connected Successfully!\");\n\n      Serial.print(\"IP Address: \");\n\n      Serial.println(WiFi.localIP());\n\n    }\n\n  }\n  else {\n\n    if (wifiConnected) {\n\n      wifiConnected = false;\n\n      Serial.println(\"WiFi Disconnected!\");\n\n    }\n\n\n    // Retry connection every 5 seconds\n\n    if (millis() - lastRetry >= retryInterval) {\n\n      lastRetry = millis();\n\n      Serial.println(\"Reconnecting to WiFi...\");\n\n      WiFi.reconnect();\n\n    }\n\n  }\n\n}\n\n\n// ==================== Distance Measurement Function ====================\n\nfloat getDistance(int trigPin, int echoPin) {\n\n  digitalWrite(trigPin, LOW);\n\n  delayMicroseconds(2);\n\n  digitalWrite(trigPin, HIGH);\n\n  delayMicroseconds(10);\n\n  digitalWrite(trigPin, LOW);\n\n\n  long duration = pulseIn(echoPin, HIGH, 15000);\n\n\n  if (duration == 0) {\n\n    return 0.0;\n\n  }\n\n\n  float distance = duration * 0.0343 / 2.0;\n\n  return distance;\n\n}\n\nvoid checkMQTT() {\n\n  if (WiFi.status() != WL_CONNECTED) {\n    return;\n  }\n\n  if (!mqttClient.connected()) {\n\n    if (millis() - lastMqttRetry >= 5000) {\n\n      lastMqttRetry = millis();\n\n      Serial.println(\"Connecting to MQTT...\");\n\n      char clientId[40];\n\n      snprintf(clientId, sizeof(clientId),\n               \"Parking-%llX\",\n               (unsigned long long)ESP.getEfuseMac());\n\n      if (mqttClient.connect(clientId)) {\n\n        Serial.println(\"MQTT Connected!\");\n\n      } else {\n\n        Serial.print(\"MQTT Failed: \");\n        Serial.println(mqttClient.state());\n\n      }\n    }\n  }\n\n  if (mqttClient.connected()) {\n    mqttClient.loop();\n  }\n}"
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "hc_sr04_1792258261826_3neu30kq3",
+      "metadataId": "hc-sr04",
+      "x": -41.12293657761931,
+      "y": 498.91980183684444,
+      "properties": {}
+    },
+    {
+      "id": "hc_sr04_1792258264842_91d8tqqs4",
+      "metadataId": "hc-sr04",
+      "x": -6.573764361916602,
+      "y": -51.6169988835897,
+      "properties": {}
+    },
+    {
+      "id": "hc_sr04_1792258270714_66balzgdr",
+      "metadataId": "hc-sr04",
+      "x": 694.7921493460608,
+      "y": -10.527869792625935,
+      "properties": {}
+    },
+    {
+      "id": "hc_sr04_1792258274698_kgo5od24e",
+      "metadataId": "hc-sr04",
+      "x": 838.369009993283,
+      "y": 543.9499701186594,
+      "properties": {}
+    },
+    {
+      "id": "servo_1793644279567_0ilntvcbf",
+      "metadataId": "servo",
+      "x": -260.98640440844713,
+      "y": -10.218596827158024,
+      "properties": {
+        "angle": 0,
+        "horn": "single",
+        "hornColor": "#ccc"
+      }
+    },
+    {
+      "id": "resistor_220_1793644315632_6bwl1ouj7",
+      "metadataId": "resistor-220",
+      "x": 600.2029250785187,
+      "y": 217.24933286146586,
+      "properties": {
+        "value": "220",
+        "rotation": 90
+      }
+    },
+    {
+      "id": "resistor_220_1793644345207_2lnr24yry",
+      "metadataId": "resistor-220",
+      "x": 628.8144953948437,
+      "y": 216.0429367626478,
+      "properties": {
+        "value": "220",
+        "rotation": 90
+      }
+    },
+    {
+      "id": "resistor_220_1793644352215_a0zc7tev3",
+      "metadataId": "resistor-220",
+      "x": 572.854240150843,
+      "y": 218.86950988998842,
+      "properties": {
+        "value": "220",
+        "rotation": 90
+      }
+    },
+    {
+      "id": "rgb_led_1793644926887_04k0d815r",
+      "metadataId": "rgb-led",
+      "x": 910.029013112532,
+      "y": 149.77949336045492,
+      "properties": {
+        "ledRed": 0,
+        "ledGreen": 0,
+        "ledBlue": 0
+      }
+    },
+    {
+      "id": "junction_d812ccfb-731c-4451-aa85-a5b0af84e3a1",
+      "metadataId": "junction",
+      "x": 651.7812303632119,
+      "y": 400.3069909181165,
+      "properties": {
+        "color": "#000000"
+      }
+    },
+    {
+      "id": "junction_9dac7787-683a-4c0f-bcea-10e662f4f1a9",
+      "metadataId": "junction",
+      "x": 617.5269602816367,
+      "y": 419.3069909181165,
+      "properties": {
+        "color": "#22c55e",
+        "state": false,
+        "value": false
+      }
+    },
+    {
+      "id": "grove_buzzer_1793690245742_83iyormq0",
+      "metadataId": "grove-buzzer",
+      "x": -392.86132242460866,
+      "y": 238.49066950423304,
+      "properties": {
+        "rotation": 180
+      }
+    },
+    {
+      "id": "junction_9fee5214-cfb2-46f6-b8ec-9e3d426af472",
+      "metadataId": "junction",
+      "x": 201.19666780508783,
+      "y": 426,
+      "properties": {
+        "color": "#000000"
+      }
+    },
+    {
+      "id": "junction_4c64fc92-cf7c-46f7-b7ee-978b3c2744f3",
+      "metadataId": "junction",
+      "x": 229.92706561556645,
+      "y": 401.5487104055157,
+      "properties": {
+        "color": "#000000"
+      }
+    },
+    {
+      "id": "servo_1793727284934_qavvs70gn",
+      "metadataId": "servo",
+      "x": -230.15446807366226,
+      "y": 501.2939059387528,
+      "properties": {
+        "angle": 0,
+        "horn": "single",
+        "hornColor": "#ccc"
+      }
+    },
+    {
+      "id": "junction_cc3b0765-9c92-4035-a789-b003a99fa3b8",
+      "metadataId": "junction",
+      "x": 245.50133497176893,
+      "y": 426,
+      "properties": {
+        "color": "#000000"
+      }
+    },
+    {
+      "id": "lcd1602_i2c_1793727814526_6moy1efnp",
+      "metadataId": "lcd1602-i2c",
+      "x": 860.2694709425278,
+      "y": 301.22509215280354,
+      "properties": {
+        "i2cAddress": "0x27",
+        "pins": "i2c",
+        "background": "green",
+        "color": "black",
+        "backlight": true
+      }
+    },
+    {
+      "id": "junction_df93bde7-8eba-479e-9a39-756f6c80c685",
+      "metadataId": "junction",
+      "x": 577.7803443873073,
+      "y": 300.5487104055157,
+      "properties": {
+        "color": "#22c55e",
+        "state": false,
+        "value": false
+      }
+    }
+  ],
+  "wires": [
+    {
+      "waypoints": [
+        {
+          "x": 540.820186288224,
+          "y": 599.4198018368445
+        },
+        {
+          "x": 540.820186288224,
+          "y": 361
+        }
+      ],
+      "id": "wire-1792258291225",
+      "start": {
+        "componentId": "hc_sr04_1792258261826_3neu30kq3",
+        "pinName": "TRIG",
+        "x": 46.177063422380684,
+        "y": 599.4198018368445
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "5",
+        "x": 466.23412166516533,
+        "y": 405.1142344703086
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 925.669009993283,
+          "y": 690.9499701186594
+        },
+        {
+          "x": 479.23412166516533,
+          "y": 690.9499701186594
+        }
+      ],
+      "id": "wire-1792258301521",
+      "start": {
+        "componentId": "hc_sr04_1792258274698_kgo5od24e",
+        "pinName": "TRIG",
+        "x": 925.669009993283,
+        "y": 644.4499701186594
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "18",
+        "x": 479.23412166516533,
+        "y": 405.1142344703086
+      },
+      "color": "#22c55e",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": 359.91507115705235,
+          "y": 200.77501424054321
+        },
+        {
+          "x": 359.91507115705235,
+          "y": 310
+        }
+      ],
+      "id": "wire-1792258310049",
+      "start": {
+        "componentId": "hc_sr04_1792258270714_66balzgdr",
+        "pinName": "ECHO",
+        "x": 792.0921493460608,
+        "y": 89.97213020737406
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "34",
+        "x": 517.2341216651653,
+        "y": 277.11423447030865
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 568.7886132240011,
+          "y": 112.71583789472714
+        },
+        {
+          "x": 568.7886132240011,
+          "y": 323
+        },
+        {
+          "x": 530.9582482238437,
+          "y": 323
+        }
+      ],
+      "id": "wire-1792258321434",
+      "start": {
+        "componentId": "hc_sr04_1792258264842_91d8tqqs4",
+        "pinName": "TRIG",
+        "x": 80.7262356380834,
+        "y": 48.8830011164103
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "21",
+        "x": 504.23412166516533,
+        "y": 405.1142344703086
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 56.177063422380684,
+          "y": 652.4499701186594
+        },
+        {
+          "x": 458.23412166516533,
+          "y": 652.4499701186594
+        },
+        {
+          "x": 458.23412166516533,
+          "y": 285.11423447030865
+        },
+        {
+          "x": 491.23412166516533,
+          "y": 285.11423447030865
+        }
+      ],
+      "id": "wire-1792477090195",
+      "start": {
+        "componentId": "hc_sr04_1792258261826_3neu30kq3",
+        "pinName": "ECHO",
+        "x": 56.177063422380684,
+        "y": 599.4198018368445
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "32",
+        "x": 491.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#22c55e",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": 46.177063422380684,
+          "y": 112.71583789472714
+        },
+        {
+          "x": 46.177063422380684,
+          "y": 339.12167971536985
+        },
+        {
+          "x": 402.9582482238437,
+          "y": 339.12167971536985
+        }
+      ],
+      "id": "wire-1792510835015",
+      "start": {
+        "componentId": "hc_sr04_1792258264842_91d8tqqs4",
+        "pinName": "ECHO",
+        "x": 90.7262356380834,
+        "y": 48.8830011164103
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "33",
+        "x": 479.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 63.08326558812827,
+          "y": 302
+        },
+        {
+          "x": 66.17706342238068,
+          "y": 302
+        },
+        {
+          "x": 66.17706342238068,
+          "y": 437
+        }
+      ],
+      "id": "wire-1792512002396",
+      "start": {
+        "componentId": "hc_sr04_1792258264842_91d8tqqs4",
+        "pinName": "GND",
+        "x": 100.7262356380834,
+        "y": 48.8830011164103
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND",
+        "x": 390.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 276.44924448503343,
+          "y": 551.5
+        },
+        {
+          "x": 276.44924448503343,
+          "y": 437
+        }
+      ],
+      "id": "wire-1792512022659",
+      "start": {
+        "componentId": "hc_sr04_1792258274698_kgo5od24e",
+        "pinName": "GND",
+        "x": 945.669009993283,
+        "y": 644.4499701186594
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND",
+        "x": 390.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 350.02184439428333,
+          "y": 599.4198018368445
+        },
+        {
+          "x": 350.02184439428333,
+          "y": 615.8153074818653
+        },
+        {
+          "x": 355.7096061807455,
+          "y": 615.8153074818653
+        },
+        {
+          "x": 355.7096061807455,
+          "y": 449.9951753996229
+        },
+        {
+          "x": 382,
+          "y": 449.9951753996229
+        }
+      ],
+      "id": "wire-1792512105091",
+      "start": {
+        "componentId": "hc_sr04_1792258261826_3neu30kq3",
+        "pinName": "VCC",
+        "x": 36.177063422380684,
+        "y": 599.4198018368445
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "VIN",
+        "x": 377.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 279.02053842863796,
+          "y": 562.9080911932612
+        },
+        {
+          "x": 279.02053842863796,
+          "y": 450
+        }
+      ],
+      "id": "wire-1792512146404",
+      "start": {
+        "componentId": "hc_sr04_1792258274698_kgo5od24e",
+        "pinName": "VCC",
+        "x": 915.669009993283,
+        "y": 644.4499701186594
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "VIN",
+        "x": 377.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 230.1628469896554,
+          "y": 562.9080911932612
+        },
+        {
+          "x": 230.1628469896554,
+          "y": 323
+        }
+      ],
+      "id": "wire-1792512157212",
+      "start": {
+        "componentId": "hc_sr04_1792258274698_kgo5od24e",
+        "pinName": "ECHO",
+        "x": 935.669009993283,
+        "y": 644.4499701186594
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "35",
+        "x": 504.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 93.77167650008283,
+          "y": 112.71583789472714
+        },
+        {
+          "x": 93.77167650008283,
+          "y": 450.1722406918033
+        },
+        {
+          "x": 382,
+          "y": 450.1722406918033
+        }
+      ],
+      "id": "wire-1792512184147",
+      "start": {
+        "componentId": "hc_sr04_1792258264842_91d8tqqs4",
+        "pinName": "VCC",
+        "x": 70.7262356380834,
+        "y": 48.8830011164103
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "VIN",
+        "x": 377.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 123.66153370407994,
+          "y": 145.17925329233765
+        },
+        {
+          "x": 123.66153370407994,
+          "y": 450
+        }
+      ],
+      "id": "wire-1792512199292",
+      "start": {
+        "componentId": "hc_sr04_1792258270714_66balzgdr",
+        "pinName": "VCC",
+        "x": 772.0921493460608,
+        "y": 89.97213020737406
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "VIN",
+        "x": 377.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 375.66974590877174,
+          "y": 425.5487104055157
+        },
+        {
+          "x": 375.66974590877174,
+          "y": 588.4390057882449
+        },
+        {
+          "x": -204.25675283008934,
+          "y": 588.4390057882449
+        }
+      ],
+      "id": "wire-1793644596424",
+      "start": {
+        "componentId": "esp32",
+        "pinName": "VIN",
+        "x": 377.23412166516533,
+        "y": 277.11423447030865
+      },
+      "end": {
+        "componentId": "servo_1793644279567_0ilntvcbf",
+        "pinName": "V+",
+        "x": -254.98640440844713,
+        "y": 55.281403172841976
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [],
+      "id": "wire-379e86a6-f6da-4e84-a675-a3ae3285484b",
+      "start": {
+        "componentId": "servo_1793644279567_0ilntvcbf",
+        "pinName": "GND",
+        "x": -254.98640440844713,
+        "y": 45.781403172841976
+      },
+      "end": {
+        "componentId": "junction_d812ccfb-731c-4451-aa85-a5b0af84e3a1",
+        "pinName": "J",
+        "x": 662.7812303632119,
+        "y": 411.3069909181165
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 609.8362379772166,
+          "y": 411.3069909181165
+        },
+        {
+          "x": 609.8362379772166,
+          "y": 438.8268007487146
+        },
+        {
+          "x": 579.1935537243845,
+          "y": 438.8268007487146
+        },
+        {
+          "x": 579.1935537243845,
+          "y": 407.75769615437025
+        },
+        {
+          "x": 530.9582482238437,
+          "y": 407.75769615437025
+        }
+      ],
+      "id": "wire-2e9f47ab-5789-47c8-adaf-7f297315a134",
+      "start": {
+        "componentId": "junction_d812ccfb-731c-4451-aa85-a5b0af84e3a1",
+        "pinName": "J",
+        "x": 662.7812303632119,
+        "y": 411.3069909181165
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND2",
+        "x": 390.23412166516533,
+        "y": 405.1142344703086
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [],
+      "id": "wire-8be4dadf-5218-438c-b022-63e94f2b1a1a",
+      "start": {
+        "componentId": "servo_1793644279567_0ilntvcbf",
+        "pinName": "PWM",
+        "x": -254.98640440844713,
+        "y": 64.78140317284198
+      },
+      "end": {
+        "componentId": "junction_9dac7787-683a-4c0f-bcea-10e662f4f1a9",
+        "pinName": "J",
+        "x": 628.5269602816367,
+        "y": 430.3069909181165
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 584.4792308287123,
+          "y": 430.3069909181165
+        },
+        {
+          "x": 584.4792308287123,
+          "y": 526.6111733241473
+        },
+        {
+          "x": 402.9582482238437,
+          "y": 526.6111733241473
+        }
+      ],
+      "id": "wire-5af618f6-e55b-49ff-ab7e-dd883c339b11",
+      "start": {
+        "componentId": "junction_9dac7787-683a-4c0f-bcea-10e662f4f1a9",
+        "pinName": "J",
+        "x": 628.5269602816367,
+        "y": 430.3069909181165
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "13",
+        "x": 403.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 628.5269602816367,
+          "y": 349.12167971536985
+        },
+        {
+          "x": 628.5269602816367,
+          "y": 411.3069909181165
+        },
+        {
+          "x": 530.9582482238437,
+          "y": 411.3069909181165
+        }
+      ],
+      "id": "wire-1793645207335",
+      "start": {
+        "componentId": "rgb_led_1793644926887_04k0d815r",
+        "pinName": "COM",
+        "x": 934.029013112532,
+        "y": 209.77949336045492
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND2",
+        "x": 390.23412166516533,
+        "y": 405.1142344703086
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 951.729013112532,
+          "y": 253.34293676264775
+        }
+      ],
+      "id": "wire-1793645235583",
+      "start": {
+        "componentId": "rgb_led_1793644926887_04k0d815r",
+        "pinName": "B",
+        "x": 951.729013112532,
+        "y": 199.77949336045492
+      },
+      "end": {
+        "componentId": "resistor_220_1793644345207_2lnr24yry",
+        "pinName": "2",
+        "x": 693.6644953948437,
+        "y": 253.34293676264775
+      },
+      "color": "#22c55e",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": 942.429013112532,
+          "y": 274.8695098899884
+        },
+        {
+          "x": 670.7812303632119,
+          "y": 274.8695098899884
+        },
+        {
+          "x": 670.7812303632119,
+          "y": 254.5493328614658
+        }
+      ],
+      "id": "wire-1793645238647",
+      "start": {
+        "componentId": "rgb_led_1793644926887_04k0d815r",
+        "pinName": "G",
+        "x": 942.429013112532,
+        "y": 199.77949336045492
+      },
+      "end": {
+        "componentId": "resistor_220_1793644315632_6bwl1ouj7",
+        "pinName": "2",
+        "x": 665.0529250785187,
+        "y": 254.5493328614658
+      },
+      "color": "#22c55e",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": 924.529013112532,
+          "y": 282.8695098899884
+        },
+        {
+          "x": 636.704240150843,
+          "y": 282.8695098899884
+        }
+      ],
+      "id": "wire-1793645241127",
+      "start": {
+        "componentId": "rgb_led_1793644926887_04k0d815r",
+        "pinName": "R",
+        "x": 924.529013112532,
+        "y": 199.77949336045492
+      },
+      "end": {
+        "componentId": "resistor_220_1793644352215_a0zc7tev3",
+        "pinName": "2",
+        "x": 637.704240150843,
+        "y": 256.1695098899884
+      },
+      "color": "#22c55e",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": 462.8096044167553,
+          "y": 336.5487104055157
+        },
+        {
+          "x": 462.8096044167553,
+          "y": 199.77949336045492
+        },
+        {
+          "x": 522.9582482238437,
+          "y": 199.77949336045492
+        },
+        {
+          "x": 522.9582482238437,
+          "y": 199.9599768210174
+        }
+      ],
+      "id": "wire-1793645278353",
+      "start": {
+        "componentId": "esp32",
+        "pinName": "25",
+        "x": 466.23412166516533,
+        "y": 277.11423447030865
+      },
+      "end": {
+        "componentId": "resistor_220_1793644352215_a0zc7tev3",
+        "pinName": "1",
+        "x": 637.704240150843,
+        "y": 197.36950988998842
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 639.36898895083,
+          "y": 349.5487104055157
+        },
+        {
+          "x": 639.36898895083,
+          "y": 161.12349076281535
+        },
+        {
+          "x": 666.0529250785187,
+          "y": 161.12349076281535
+        }
+      ],
+      "id": "wire-1793645285575",
+      "start": {
+        "componentId": "esp32",
+        "pinName": "26",
+        "x": 453.23412166516533,
+        "y": 277.11423447030865
+      },
+      "end": {
+        "componentId": "resistor_220_1793644315632_6bwl1ouj7",
+        "pinName": "1",
+        "x": 665.0529250785187,
+        "y": 195.74933286146586
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 303.4802226801566,
+          "y": 361.5487104055157
+        },
+        {
+          "x": 303.4802226801566,
+          "y": 142.13174187961627
+        },
+        {
+          "x": 694.6644953948437,
+          "y": 142.13174187961627
+        }
+      ],
+      "id": "wire-1793645294951",
+      "start": {
+        "componentId": "esp32",
+        "pinName": "27",
+        "x": 441.23412166516533,
+        "y": 277.11423447030865
+      },
+      "end": {
+        "componentId": "resistor_220_1793644345207_2lnr24yry",
+        "pinName": "1",
+        "x": 693.6644953948437,
+        "y": 194.5429367626478
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 795.0460656219022,
+          "y": 89.97213020737406
+        },
+        {
+          "x": 795.0460656219022,
+          "y": 610.5590577758737
+        },
+        {
+          "x": 207.5045527065622,
+          "y": 610.5590577758737
+        },
+        {
+          "x": 207.5045527065622,
+          "y": 437
+        }
+      ],
+      "id": "wire-7f313fe0-1106-4fe0-8e18-ebfb84fec0cb",
+      "start": {
+        "componentId": "hc_sr04_1792258270714_66balzgdr",
+        "pinName": "GND",
+        "x": 802.0921493460608,
+        "y": 89.97213020737406
+      },
+      "end": {
+        "componentId": "junction_9fee5214-cfb2-46f6-b8ec-9e3d426af472",
+        "pinName": "J",
+        "x": 212.19666780508783,
+        "y": 437
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 253.4185429244702,
+          "y": 205.87622201882726
+        },
+        {
+          "x": 253.4185429244702,
+          "y": 428.21122319571595
+        },
+        {
+          "x": 402.9582482238437,
+          "y": 428.21122319571595
+        }
+      ],
+      "id": "wire-1793690283181",
+      "start": {
+        "componentId": "grove_buzzer_1793690245742_83iyormq0",
+        "pinName": "VCC",
+        "x": -47.86132242460866,
+        "y": 339.99066950423304
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "VIN",
+        "x": 377.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 66.17706342238068,
+          "y": 412.5487104055157
+        }
+      ],
+      "id": "wire-d64dfd06-939b-451d-8603-ec83cd286259",
+      "start": {
+        "componentId": "hc_sr04_1792258261826_3neu30kq3",
+        "pinName": "GND",
+        "x": 66.17706342238068,
+        "y": 599.4198018368445
+      },
+      "end": {
+        "componentId": "junction_4c64fc92-cf7c-46f7-b7ee-978b3c2744f3",
+        "pinName": "J",
+        "x": 240.92706561556645,
+        "y": 412.5487104055157
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [],
+      "id": "wire-53055707-ea14-425a-8561-34f77508153a",
+      "start": {
+        "componentId": "junction_4c64fc92-cf7c-46f7-b7ee-978b3c2744f3",
+        "pinName": "J",
+        "x": 240.92706561556645,
+        "y": 412.5487104055157
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND",
+        "x": 390.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 209.37881201094936,
+          "y": 412.5487104055157
+        },
+        {
+          "x": 209.37881201094936,
+          "y": 371.01837023228626
+        },
+        {
+          "x": 238.4724105515967,
+          "y": 371.01837023228626
+        },
+        {
+          "x": 238.4724105515967,
+          "y": 235.4390721488399
+        }
+      ],
+      "id": "wire-1793690308813",
+      "start": {
+        "componentId": "esp32",
+        "pinName": "GND",
+        "x": 390.23412166516533,
+        "y": 277.11423447030865
+      },
+      "end": {
+        "componentId": "grove_buzzer_1793690245742_83iyormq0",
+        "pinName": "GND",
+        "x": -58.86132242460866,
+        "y": 339.99066950423304
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": -25.86132242460866,
+          "y": 367.49066950423304
+        },
+        {
+          "x": 201.37881201094936,
+          "y": 367.49066950423304
+        },
+        {
+          "x": 201.37881201094936,
+          "y": 269.11423447030865
+        },
+        {
+          "x": 428.23412166516533,
+          "y": 269.11423447030865
+        }
+      ],
+      "id": "wire-1793690324285",
+      "start": {
+        "componentId": "grove_buzzer_1793690245742_83iyormq0",
+        "pinName": "SIG",
+        "x": -25.86132242460866,
+        "y": 339.99066950423304
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "14",
+        "x": 428.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#22c55e",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [],
+      "id": "wire-55e88aad-43b6-4e87-b402-ea407803299a",
+      "start": {
+        "componentId": "junction_9fee5214-cfb2-46f6-b8ec-9e3d426af472",
+        "pinName": "J",
+        "x": 212.19666780508783,
+        "y": 437
+      },
+      "end": {
+        "componentId": "junction_cc3b0765-9c92-4035-a789-b003a99fa3b8",
+        "pinName": "J",
+        "x": 256.5013349717689,
+        "y": 437
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 402.9582482238437,
+          "y": 437
+        }
+      ],
+      "id": "wire-66e33463-8011-4c7b-864d-fff8804365b0",
+      "start": {
+        "componentId": "junction_cc3b0765-9c92-4035-a789-b003a99fa3b8",
+        "pinName": "J",
+        "x": 256.5013349717689,
+        "y": 437
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND",
+        "x": 390.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 290.4850299774847,
+          "y": 523.7795933776573
+        },
+        {
+          "x": 290.4850299774847,
+          "y": 391.1243709076122
+        },
+        {
+          "x": 402.9582482238437,
+          "y": 391.1243709076122
+        }
+      ],
+      "id": "wire-1793727410821",
+      "start": {
+        "componentId": "servo_1793727284934_qavvs70gn",
+        "pinName": "GND",
+        "x": -224.15446807366226,
+        "y": 557.2939059387528
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND",
+        "x": 390.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": -238.15446807366226,
+          "y": 566.7939059387528
+        },
+        {
+          "x": -238.15446807366226,
+          "y": 375.49066950423304
+        },
+        {
+          "x": 148.87706342238067,
+          "y": 375.49066950423304
+        },
+        {
+          "x": 148.87706342238067,
+          "y": 285.11423447030865
+        },
+        {
+          "x": 377.23412166516533,
+          "y": 285.11423447030865
+        }
+      ],
+      "id": "wire-1793727429498",
+      "start": {
+        "componentId": "servo_1793727284934_qavvs70gn",
+        "pinName": "V+",
+        "x": -224.15446807366226,
+        "y": 566.7939059387528
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "VIN",
+        "x": 377.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#cc0000",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": -246.15446807366226,
+          "y": 576.2939059387528
+        },
+        {
+          "x": -246.15446807366226,
+          "y": 482
+        },
+        {
+          "x": 415.23412166516533,
+          "y": 482
+        }
+      ],
+      "id": "wire-1793727434971",
+      "start": {
+        "componentId": "servo_1793727284934_qavvs70gn",
+        "pinName": "PWM",
+        "x": -224.15446807366226,
+        "y": 576.2939059387528
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "12",
+        "x": 415.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#22c55e",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": 720.3552689650033,
+          "y": 355.6779521241628
+        },
+        {
+          "x": 720.3552689650033,
+          "y": 415.86992640260047
+        },
+        {
+          "x": 530.9582482238437,
+          "y": 415.86992640260047
+        }
+      ],
+      "id": "wire-1793727947614",
+      "start": {
+        "componentId": "lcd1602_i2c_1793727814526_6moy1efnp",
+        "pinName": "GND",
+        "x": 870.2694709425278,
+        "y": 339.22509215280354
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND2",
+        "x": 390.23412166516533,
+        "y": 405.1142344703086
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 738.032218734964,
+          "y": 365.1779521241628
+        },
+        {
+          "x": 738.032218734964,
+          "y": 444.7567975055097
+        },
+        {
+          "x": 402.9582482238437,
+          "y": 444.7567975055097
+        }
+      ],
+      "id": "wire-1793727995757",
+      "start": {
+        "componentId": "lcd1602_i2c_1793727814526_6moy1efnp",
+        "pinName": "VCC",
+        "x": 870.2694709425278,
+        "y": 348.72509215280354
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "VIN",
+        "x": 377.23412166516533,
+        "y": 277.11423447030865
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 782.0921493460608,
+          "y": 311.5487104055157
+        }
+      ],
+      "id": "wire-7a04c4ad-840d-47d2-b388-9ddca542a395",
+      "start": {
+        "componentId": "hc_sr04_1792258270714_66balzgdr",
+        "pinName": "TRIG",
+        "x": 782.0921493460608,
+        "y": 89.97213020737406
+      },
+      "end": {
+        "componentId": "junction_df93bde7-8eba-479e-9a39-756f6c80c685",
+        "pinName": "J",
+        "x": 588.7803443873073,
+        "y": 311.5487104055157
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [],
+      "id": "wire-eea58c34-8e1a-4080-b114-18ffdf9d6d57",
+      "start": {
+        "componentId": "junction_df93bde7-8eba-479e-9a39-756f6c80c685",
+        "pinName": "J",
+        "x": 588.7803443873073,
+        "y": 311.5487104055157
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "19",
+        "x": 491.23412166516533,
+        "y": 405.1142344703086
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 588.7803443873073,
+          "y": 374.6779521241628
+        },
+        {
+          "x": 588.7803443873073,
+          "y": 379.01837023228626
+        },
+        {
+          "x": 584.4792308287123,
+          "y": 379.01837023228626
+        },
+        {
+          "x": 584.4792308287123,
+          "y": 260.5487104055157
+        }
+      ],
+      "id": "wire-1793728116561",
+      "start": {
+        "componentId": "lcd1602_i2c_1793727814526_6moy1efnp",
+        "pinName": "SDA",
+        "x": 870.2694709425278,
+        "y": 358.22509215280354
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "22",
+        "x": 542.2341216651653,
+        "y": 405.1142344703086
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 597.7243091199995,
+          "y": 384.1779521241628
+        },
+        {
+          "x": 597.7243091199995,
+          "y": 247.5487104055157
+        }
+      ],
+      "id": "wire-1793728130341",
+      "start": {
+        "componentId": "lcd1602_i2c_1793727814526_6moy1efnp",
+        "pinName": "SCL",
+        "x": 870.2694709425278,
+        "y": 367.72509215280354
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "23",
+        "x": 555.2341216651653,
+        "y": 405.1142344703086
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    }
+  ],
+  "activeBoardId": "esp32"
+}
